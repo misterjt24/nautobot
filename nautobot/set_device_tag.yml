@@ -1,0 +1,72 @@
+---
+# Adds the tag "offen" to every device of the given inventory in Nautobot.
+# Existing tags on the devices are kept.
+#
+# Usage:
+#   ansible-playbook -i hostfiles/host_dev_network_username.ini set_offen_tag.yml
+#   ansible-playbook -i hostfiles/host_dev_network_username.ini set_offen_tag.yml -e tag_name=anderer_tag
+- name: Add the "offen" tag to inventory devices in Nautobot
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    tag_name: "offen"
+    device_names: "{{ groups['all'] | difference(['localhost']) }}"
+
+  tasks:
+    - name: Read inventory devices, their tags and the existing tags from Nautobot
+      networktocode.nautobot.graphql_info:
+        url: "{{ nautobot_url }}"
+        token: "{{ nautobot_token }}"
+        validate_certs: false
+        query: |
+          query ($names: [String], $tag: [String]) {
+            devices(name: $names) {
+              name
+              tags {
+                name
+              }
+            }
+            tags(name: $tag) {
+              name
+            }
+          }
+        graph_variables:
+          names: "{{ device_names }}"
+          tag: ["{{ tag_name }}"]
+      register: nautobot_data
+
+    - name: Create the tag in Nautobot if it does not exist yet
+      networktocode.nautobot.tag:
+        url: "{{ nautobot_url }}"
+        token: "{{ nautobot_token }}"
+        validate_certs: false
+        name: "{{ tag_name }}"
+        content_types:
+          - dcim.device
+        state: present
+      when: nautobot_data.data.tags | length == 0
+
+    - name: Require every inventory host to exist in Nautobot
+      ansible.builtin.assert:
+        that:
+          - item in (nautobot_data.data.devices | map(attribute='name') | list)
+        fail_msg: "Device {{ item }} was not found in Nautobot."
+        quiet: true
+      loop: "{{ device_names }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Add the tag to the device and retain its existing tags
+      networktocode.nautobot.device:
+        url: "{{ nautobot_url }}"
+        token: "{{ nautobot_token }}"
+        validate_certs: false
+        name: "{{ item.name }}"
+        tags: "{{ item.tags | map(attribute='name') | list | union([tag_name]) }}"
+        state: present
+      loop: "{{ nautobot_data.data.devices }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: tag_name not in (item.tags | map(attribute='name') | list)
