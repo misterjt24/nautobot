@@ -1,0 +1,118 @@
+---
+- name: Configure and verify SNMPv3 on Cisco switches
+  hosts: cisco_switches
+  gather_facts: false
+  vars_files:
+    - snmp_config.yml
+
+  tasks:
+    - name: Require at least one SNMP credential
+      ansible.builtin.assert:
+        that:
+          - snmp | default([]) | length > 0
+        fail_msg: "snmp_config.yml must define a non-empty snmp list."
+
+    - name: Require an SNMP credential ID
+      ansible.builtin.assert:
+        that:
+          - snmp_config_id | default('') | string | length > 0
+        fail_msg: "Pass the selected credential ID with -e snmp_config_id=<id>."
+
+    - name: Select the requested SNMP credential
+      ansible.builtin.set_fact:
+        selected_snmp_configs: >-
+          {{ snmp | selectattr('id', 'equalto', snmp_config_id) | list }}
+
+    - name: Require exactly one matching SNMP credential
+      ansible.builtin.assert:
+        that:
+          - selected_snmp_configs | length == 1
+        fail_msg: >-
+          Expected exactly one SNMP credential with ID '{{ snmp_config_id }}',
+          found {{ selected_snmp_configs | length }}.
+
+    - name: Validate SNMPv3 authPriv credential values
+      ansible.builtin.assert:
+        that:
+          - item.version | string == "3"
+          - item.type == "v3_auth_privacy"
+          - item.auth_protocol | upper == "SHA1-96"
+          - item.privacy_protocol | upper == "AES-128"
+          - item.id | length > 0
+          - item.security_name | length > 0
+        fail_msg: >-
+          Credential {{ item.id | default('unknown') }} must use SNMPv3
+          authPriv with SHA1-96 and AES-128.
+      loop: "{{ selected_snmp_configs }}"
+      loop_control:
+        label: "{{ item.id | default('unknown') }}"
+
+    - name: Gather existing SNMP users
+      cisco.ios.ios_snmp_server:
+        state: gathered
+      register: existing_snmp_config
+
+    - name: Remove all existing SNMP users
+      cisco.ios.ios_snmp_server:
+        config:
+          users: "{{ existing_snmp_config.gathered.users }}"
+        state: deleted
+      when: existing_snmp_config.gathered.users | default([]) | length > 0
+
+    - name: Configure SNMPv3 authPriv group and user
+      cisco.ios.ios_snmp_server:
+        config:
+          groups:
+            - group: "snmp-{{ item.id }}"
+              version: v3
+              version_option: priv
+          users:
+            - username: "{{ item.security_name }}"
+              group: "snmp-{{ item.id }}"
+              version: v3
+              authentication:
+                algorithm: sha
+                password: "{{ item.auth_password }}"
+              encryption:
+                priv: aes
+                priv_option: "128"
+                password: "{{ item.privacy_password }}"
+        state: merged
+      loop: "{{ selected_snmp_configs }}"
+      loop_control:
+        label: "{{ item.id }}"
+      no_log: true
+
+    - name: Require the device IP address for SNMP polling
+      ansible.builtin.assert:
+        that:
+          - ansible_host is defined
+          - ansible_host | string | length > 0
+        fail_msg: "Set ansible_host to the device IP address in inventory."
+
+    - name: Verify SNMPv3 polling from the control node
+      community.general.snmp_facts:
+        host: "{{ ansible_host }}"
+        version: v3
+        level: authPriv
+        username: "{{ item.security_name }}"
+        integrity: sha
+        authkey: "{{ item.auth_password }}"
+        privacy: aes
+        privkey: "{{ item.privacy_password }}"
+      delegate_to: localhost
+      loop: "{{ selected_snmp_configs }}"
+      loop_control:
+        label: "{{ item.id }}"
+      register: snmp_poll
+      no_log: true
+
+    - name: Report sanitized SNMPv3 verification results
+      ansible.builtin.debug:
+        msg: >-
+          SNMPv3 polling succeeded for {{ inventory_hostname }}
+          (credential {{ item.item.id }},
+          sysName={{ item.ansible_facts.ansible_sysname | default('unavailable') }}).
+      loop: "{{ snmp_poll.results }}"
+      loop_control:
+        label: "{{ item.item.id }}"
