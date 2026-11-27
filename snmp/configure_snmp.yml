@@ -105,21 +105,19 @@
              | list }}
       when: existing_users | length > 0
 
-    - name: Remove SNMP groups of other credentials from snmp_config.yml
+    # All existing groups are removed, including the selected group;
+    # it is re-created by the following task. Groups are removed after the
+    # users, so no user is left pointing to a missing group.
+    - name: Remove all existing SNMP groups
       cisco.ios.ios_config:
-        lines: "{{ stale_group_cmds }}"
-      vars:
-        managed_groups: "{{ snmp | selectattr('group', 'defined') | map(attribute='group') | unique | list }}"
-        stale_groups: >-
-          {{ existing_snmp_config.gathered.groups | default([])
-             | selectattr('group', 'in', managed_groups)
-             | rejectattr('group', 'equalto', snmp_group)
-             | list }}
-        stale_group_cmds: >-
-          {{ stale_groups | map(attribute='group')
-             | map('regex_replace', '^(.*)$', 'no snmp-server group \1 v3 priv')
-             | list }}
-      when: stale_groups | length > 0
+        lines:
+          - >-
+            no snmp-server group {{ item.group }} {{ item.version | default('v3') }}
+            {{- (' ' ~ item.version_option) if item.version_option is defined else '' }}
+            {{- (' context ' ~ item.context) if item.context is defined else '' }}
+      loop: "{{ existing_snmp_config.gathered.groups | default([]) }}"
+      loop_control:
+        label: "{{ item.group }}"
 
     # Passwords cannot be read back from the device, so this task always
     # re-applies the user (reported as changed on every run).
