@@ -4,6 +4,7 @@ snmp:
     version: 3
     type: v3_auth_privacy
     security_name: admin
+    group: monitoring
     auth_protocol: SHA1-96
     auth_password: Password12345
     privacy_protocol: AES-128
@@ -12,6 +13,7 @@ snmp:
     version: 3
     type: v3_auth_privacy
     security_name: admin
+    group: monitoring
     auth_protocol: SHA1-96
     auth_password: Password123456
     privacy_protocol: AES-128
@@ -20,6 +22,7 @@ snmp:
     version: 3
     type: v3_auth_privacy
     security_name: admin
+    group: monitoring
     auth_protocol: SHA1-96
     auth_password: Password1234567
     privacy_protocol: AES-128

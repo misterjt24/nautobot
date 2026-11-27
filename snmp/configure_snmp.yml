@@ -1,4 +1,10 @@
 ---
+# Usage:
+#   ansible-playbook -i inventory.yml configure_snmp.yml -e snmp_config_id=cred-1
+#
+# Replaces all SNMPv3 users on the device with the selected credential.
+# Other SNMP configuration (communities, hosts, traps, views, ...) is kept.
+
 - name: Configure and verify SNMPv3 on Cisco switches
   hosts: cisco_switches
   gather_facts: false
@@ -6,22 +12,30 @@
     - snmp_config.yml
 
   tasks:
+    # ---------------------------------------------------------------------
+    # Pre-flight checks (no device changes yet)
+    # ---------------------------------------------------------------------
     - name: Require at least one SNMP credential
       ansible.builtin.assert:
         that:
           - snmp | default([]) | length > 0
         fail_msg: "snmp_config.yml must define a non-empty snmp list."
+        quiet: true
+      run_once: true
 
     - name: Require an SNMP credential ID
       ansible.builtin.assert:
         that:
           - snmp_config_id | default('') | string | length > 0
         fail_msg: "Pass the selected credential ID with -e snmp_config_id=<id>."
+        quiet: true
+      run_once: true
 
     - name: Select the requested SNMP credential
       ansible.builtin.set_fact:
         selected_snmp_configs: >-
-          {{ snmp | selectattr('id', 'equalto', snmp_config_id) | list }}
+          {{ snmp | selectattr('id', 'equalto', snmp_config_id | string) | list }}
+      run_once: true
 
     - name: Require exactly one matching SNMP credential
       ansible.builtin.assert:
@@ -30,57 +44,32 @@
         fail_msg: >-
           Expected exactly one SNMP credential with ID '{{ snmp_config_id }}',
           found {{ selected_snmp_configs | length }}.
+        quiet: true
+      run_once: true
+
+    - name: Set the selected credential and target group name
+      ansible.builtin.set_fact:
+        snmp_cred: "{{ selected_snmp_configs | first }}"
+        snmp_group: "{{ (selected_snmp_configs | first).group | default('') }}"
+      run_once: true
+      no_log: true
 
     - name: Validate SNMPv3 authPriv credential values
       ansible.builtin.assert:
         that:
-          - item.version | string == "3"
-          - item.type == "v3_auth_privacy"
-          - item.auth_protocol | upper == "SHA1-96"
-          - item.privacy_protocol | upper == "AES-128"
-          - item.id | length > 0
-          - item.security_name | length > 0
+          - snmp_cred.version | string == "3"
+          - snmp_cred.type | default('') == "v3_auth_privacy"
+          - snmp_cred.auth_protocol | default('') | upper == "SHA1-96"
+          - snmp_cred.privacy_protocol | default('') | upper == "AES-128"
+          - snmp_cred.security_name | default('') | length > 0
+          - snmp_group | length > 0
+          - snmp_cred.auth_password | default('') | length >= 8
+          - snmp_cred.privacy_password | default('') | length >= 8
         fail_msg: >-
-          Credential {{ item.id | default('unknown') }} must use SNMPv3
-          authPriv with SHA1-96 and AES-128.
-      loop: "{{ selected_snmp_configs }}"
-      loop_control:
-        label: "{{ item.id | default('unknown') }}"
-
-    - name: Gather existing SNMP users
-      cisco.ios.ios_snmp_server:
-        state: gathered
-      register: existing_snmp_config
-
-    - name: Remove all existing SNMP users
-      cisco.ios.ios_snmp_server:
-        config:
-          users: "{{ existing_snmp_config.gathered.users }}"
-        state: deleted
-      when: existing_snmp_config.gathered.users | default([]) | length > 0
-
-    - name: Configure SNMPv3 authPriv group and user
-      cisco.ios.ios_snmp_server:
-        config:
-          groups:
-            - group: "snmp-{{ item.id }}"
-              version: v3
-              version_option: priv
-          users:
-            - username: "{{ item.security_name }}"
-              group: "snmp-{{ item.id }}"
-              version: v3
-              authentication:
-                algorithm: sha
-                password: "{{ item.auth_password }}"
-              encryption:
-                priv: aes
-                priv_option: "128"
-                password: "{{ item.privacy_password }}"
-        state: merged
-      loop: "{{ selected_snmp_configs }}"
-      loop_control:
-        label: "{{ item.id }}"
+          Credential {{ snmp_cred.id }} must use SNMPv3 authPriv with SHA1-96
+          and AES-128, a security_name, a group and passwords of at least 8 characters.
+        quiet: true
+      run_once: true
       no_log: true
 
     - name: Require the device IP address for SNMP polling
@@ -89,30 +78,99 @@
           - ansible_host is defined
           - ansible_host | string | length > 0
         fail_msg: "Set ansible_host to the device IP address in inventory."
+        quiet: true
 
+    # ---------------------------------------------------------------------
+    # Device configuration
+    # ---------------------------------------------------------------------
+    - name: Gather existing SNMP configuration
+      cisco.ios.ios_snmp_server:
+        state: gathered
+      register: existing_snmp_config
+
+    # NOTE: ios_snmp_server with state=deleted ignores 'config' and wipes the
+    # complete SNMP configuration. Remove the users explicitly instead.
+    # All existing users are removed, including the selected credential;
+    # it is re-created by the following tasks.
+    - name: Remove all existing SNMP users
+      cisco.ios.ios_config:
+        lines: "{{ user_remove_cmds }}"
+      vars:
+        existing_users: "{{ existing_snmp_config.gathered.users | default([]) }}"
+        user_remove_cmds: >-
+          {{ existing_users | map(attribute='username')
+             | zip(existing_users | map(attribute='group'))
+             | map('join', ' ')
+             | map('regex_replace', '^(.*)$', 'no snmp-server user \1 v3')
+             | list }}
+      when: existing_users | length > 0
+
+    - name: Remove SNMP groups of other credentials from snmp_config.yml
+      cisco.ios.ios_config:
+        lines: "{{ stale_group_cmds }}"
+      vars:
+        managed_groups: "{{ snmp | selectattr('group', 'defined') | map(attribute='group') | unique | list }}"
+        stale_groups: >-
+          {{ existing_snmp_config.gathered.groups | default([])
+             | selectattr('group', 'in', managed_groups)
+             | rejectattr('group', 'equalto', snmp_group)
+             | list }}
+        stale_group_cmds: >-
+          {{ stale_groups | map(attribute='group')
+             | map('regex_replace', '^(.*)$', 'no snmp-server group \1 v3 priv')
+             | list }}
+      when: stale_groups | length > 0
+
+    # Passwords cannot be read back from the device, so this task always
+    # re-applies the user (reported as changed on every run).
+    - name: Configure SNMPv3 authPriv group and user
+      cisco.ios.ios_snmp_server:
+        config:
+          groups:
+            - group: "{{ snmp_group }}"
+              version: v3
+              version_option: priv
+          users:
+            - username: "{{ snmp_cred.security_name }}"
+              group: "{{ snmp_group }}"
+              version: v3
+              authentication:
+                algorithm: sha
+                password: "{{ snmp_cred.auth_password }}"
+              encryption:
+                priv: aes
+                priv_option: "128"
+                password: "{{ snmp_cred.privacy_password }}"
+        state: merged
+      no_log: true
+
+    - name: Save running configuration when modified
+      cisco.ios.ios_config:
+        save_when: modified
+
+    # ---------------------------------------------------------------------
+    # Verification (requires pysnmp on the control node)
+    # ---------------------------------------------------------------------
     - name: Verify SNMPv3 polling from the control node
       community.general.snmp_facts:
         host: "{{ ansible_host }}"
         version: v3
         level: authPriv
-        username: "{{ item.security_name }}"
+        username: "{{ snmp_cred.security_name }}"
         integrity: sha
-        authkey: "{{ item.auth_password }}"
+        authkey: "{{ snmp_cred.auth_password }}"
         privacy: aes
-        privkey: "{{ item.privacy_password }}"
+        privkey: "{{ snmp_cred.privacy_password }}"
       delegate_to: localhost
-      loop: "{{ selected_snmp_configs }}"
-      loop_control:
-        label: "{{ item.id }}"
       register: snmp_poll
+      retries: 3
+      delay: 5
+      until: snmp_poll is succeeded
       no_log: true
 
     - name: Report sanitized SNMPv3 verification results
       ansible.builtin.debug:
         msg: >-
           SNMPv3 polling succeeded for {{ inventory_hostname }}
-          (credential {{ item.item.id }},
-          sysName={{ item.ansible_facts.ansible_sysname | default('unavailable') }}).
-      loop: "{{ snmp_poll.results }}"
-      loop_control:
-        label: "{{ item.item.id }}"
+          (credential {{ snmp_cred.id }},
+          sysName={{ snmp_poll.ansible_facts.ansible_sysname | default('unavailable') }}).
