@@ -3,7 +3,7 @@ snmp:
   - id: cred-1
     version: 3
     type: v3_auth_privacy
-    security_name: admin
+    security_name: admin_cred-1
     group: monitoring
     auth_protocol: SHA1-96
     auth_password: Password12345
@@ -12,7 +12,7 @@ snmp:
   - id: cred-2
     version: 3
     type: v3_auth_privacy
-    security_name: admin
+    security_name: admin_cred-2
     group: monitoring
     auth_protocol: SHA1-96
     auth_password: Password123456
@@ -21,7 +21,7 @@ snmp:
   - id: cred-3
     version: 3
     type: v3_auth_privacy
-    security_name: admin
+    security_name: admin_cred-3
     group: monitoring
     auth_protocol: SHA1-96
     auth_password: Password1234567

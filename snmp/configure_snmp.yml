@@ -1,6 +1,7 @@
 ---
 # Usage:
 #   ansible-playbook -i inventory.yml configure_snmp.yml -e snmp_config_id=cred-1
+#   ansible-playbook -i inventory.yml configure_snmp.yml -e snmp_config_id=nautobot
 #
 # Replaces all SNMPv3 users on the device with the selected credential.
 # Other SNMP configuration (communities, hosts, traps, views, ...) is kept.
@@ -27,31 +28,70 @@
       ansible.builtin.assert:
         that:
           - snmp_config_id | default('') | string | length > 0
-        fail_msg: "Pass the selected credential ID with -e snmp_config_id=<id>."
+        fail_msg: "Pass a credential ID or 'nautobot' with -e snmp_config_id=<id>."
         quiet: true
-      run_once: true
 
-    - name: Select the requested SNMP credential
+    - name: Look up the device SNMP credential in Nautobot
+      networktocode.nautobot.graphql_info:
+        url: "{{ nautobot_url }}"
+        token: "{{ nautobot_token }}"
+        validate_certs: false
+        query: |
+          {
+            devices(name: "{{ inventory_hostname }}") {
+              name
+              _custom_field_data
+            }
+          }
+      register: nautobot_device
+      delegate_to: localhost
+      when: snmp_config_id | default('') | string == 'nautobot'
+      no_log: true
+
+    - name: Require the device to exist in Nautobot
+      ansible.builtin.assert:
+        that:
+          - nautobot_device.data.devices | length == 1
+        fail_msg: "Expected exactly one Nautobot device named {{ inventory_hostname }}."
+        quiet: true
+      when: snmp_config_id | default('') | string == 'nautobot'
+
+    - name: Require the Nautobot device to have an SNMP credential
+      ansible.builtin.assert:
+        that:
+          - nautobot_device.data.devices[0]._custom_field_data.snmp_credentials | default('') | string | length > 0
+        fail_msg: "Device {{ inventory_hostname }} has no snmp_credentials custom field in Nautobot."
+        quiet: true
+      when: snmp_config_id | default('') | string == 'nautobot'
+
+    - name: Use the SNMP credential ID from Nautobot
+      ansible.builtin.set_fact:
+        effective_snmp_config_id: "{{ nautobot_device.data.devices[0]._custom_field_data.snmp_credentials }}"
+      when: snmp_config_id | default('') | string == 'nautobot'
+
+    - name: Use the explicitly provided SNMP credential ID
+      ansible.builtin.set_fact:
+        effective_snmp_config_id: "{{ snmp_config_id }}"
+      when: snmp_config_id | default('') | string != 'nautobot'
+
+    - name: Select the effective SNMP credential
       ansible.builtin.set_fact:
         selected_snmp_configs: >-
-          {{ snmp | selectattr('id', 'equalto', snmp_config_id | string) | list }}
-      run_once: true
+          {{ snmp | selectattr('id', 'equalto', effective_snmp_config_id | string) | list }}
 
     - name: Require exactly one matching SNMP credential
       ansible.builtin.assert:
         that:
           - selected_snmp_configs | length == 1
         fail_msg: >-
-          Expected exactly one SNMP credential with ID '{{ snmp_config_id }}',
+          Expected exactly one SNMP credential with ID '{{ effective_snmp_config_id }}',
           found {{ selected_snmp_configs | length }}.
         quiet: true
-      run_once: true
 
     - name: Set the selected credential and target group name
       ansible.builtin.set_fact:
         snmp_cred: "{{ selected_snmp_configs | first }}"
         snmp_group: "{{ (selected_snmp_configs | first).group | default('') }}"
-      run_once: true
       no_log: true
 
     - name: Validate SNMPv3 authPriv credential values
@@ -69,7 +109,6 @@
           Credential {{ snmp_cred.id }} must use SNMPv3 authPriv with SHA1-96
           and AES-128, a security_name, a group and passwords of at least 8 characters.
         quiet: true
-      run_once: true
       no_log: true
 
     - name: Require the device IP address for SNMP polling
