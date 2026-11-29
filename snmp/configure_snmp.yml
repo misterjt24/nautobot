@@ -3,6 +3,10 @@
 #   ansible-playbook -i inventory.yml configure_snmp.yml -e snmp_config_id=cred-1
 #   ansible-playbook -i inventory.yml configure_snmp.yml -e snmp_config_id=nautobot
 #
+# With snmp_config_id=nautobot, the credential ID is read from the device's
+# Nautobot snmp_credentials custom field. With an explicit credential ID, that
+# ID is written to the custom field after SNMP polling succeeds.
+#
 # Replaces all SNMPv3 users on the device with the selected credential.
 # Other SNMP configuration (communities, hosts, traps, views, ...) is kept.
 
@@ -203,6 +207,19 @@
       retries: 3
       delay: 5
       until: snmp_poll is succeeded
+      no_log: true
+
+    - name: Save the configured SNMP credential ID in Nautobot
+      networktocode.nautobot.device:
+        url: "{{ nautobot_url }}"
+        token: "{{ nautobot_token }}"
+        validate_certs: false
+        name: "{{ inventory_hostname }}"
+        custom_fields:
+          snmp_credentials: "{{ effective_snmp_config_id }}"
+        state: present
+      delegate_to: localhost
+      when: snmp_config_id | default('') | string != 'nautobot'
       no_log: true
 
     - name: Report sanitized SNMPv3 verification results
