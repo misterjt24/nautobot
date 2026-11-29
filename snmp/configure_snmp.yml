@@ -7,6 +7,9 @@
 # Nautobot snmp_credentials custom field. With an explicit credential ID, that
 # ID is written to the custom field after SNMP polling succeeds.
 #
+# Add IOS and NX-OS devices to cisco_switches; set ansible_network_os to
+# cisco.ios.ios or cisco.nxos.nxos for each host.
+#
 # Replaces all SNMPv3 users on the device with the selected credential.
 # Other SNMP configuration (communities, hosts, traps, views, ...) is kept.
 
@@ -34,6 +37,19 @@
           - snmp_config_id | default('') | string | length > 0
         fail_msg: "Pass a credential ID or 'nautobot' with -e snmp_config_id=<id>."
         quiet: true
+
+    - name: Require a supported Cisco network operating system
+      ansible.builtin.assert:
+        that:
+          - ansible_network_os | default('cisco.ios.ios') in ['cisco.ios.ios', 'cisco.nxos.nxos']
+        fail_msg: "Set ansible_network_os to cisco.ios.ios or cisco.nxos.nxos."
+        quiet: true
+
+    - name: Select the device operating system
+      ansible.builtin.set_fact:
+        snmp_device_os: >-
+          {{ 'nxos' if ansible_network_os | default('cisco.ios.ios') == 'cisco.nxos.nxos'
+             else 'ios' }}
 
     - name: Look up the device SNMP credential in Nautobot
       networktocode.nautobot.graphql_info:
@@ -126,16 +142,17 @@
     # ---------------------------------------------------------------------
     # Device configuration
     # ---------------------------------------------------------------------
-    - name: Gather existing SNMP configuration
+    - name: Gather existing IOS SNMP configuration
       cisco.ios.ios_snmp_server:
         state: gathered
       register: existing_snmp_config
+      when: snmp_device_os == 'ios'
 
     # NOTE: ios_snmp_server with state=deleted ignores 'config' and wipes the
     # complete SNMP configuration. Remove the users explicitly instead.
     # All existing users are removed, including the selected credential;
     # it is re-created by the following tasks.
-    - name: Remove all existing SNMP users
+    - name: Remove all existing IOS SNMP users
       cisco.ios.ios_config:
         lines: "{{ user_remove_cmds }}"
       vars:
@@ -146,12 +163,14 @@
              | map('join', ' ')
              | map('regex_replace', '^(.*)$', 'no snmp-server user \1 v3')
              | list }}
-      when: existing_users | length > 0
+      when:
+        - snmp_device_os == 'ios'
+        - existing_users | length > 0
 
     # All existing groups are removed, including the selected group;
     # it is re-created by the following task. Groups are removed after the
     # users, so no user is left pointing to a missing group.
-    - name: Remove all existing SNMP groups
+    - name: Remove all existing IOS SNMP groups
       cisco.ios.ios_config:
         lines:
           - >-
@@ -161,10 +180,11 @@
       loop: "{{ existing_snmp_config.gathered.groups | default([]) }}"
       loop_control:
         label: "{{ item.group }}"
+      when: snmp_device_os == 'ios'
 
     # Passwords cannot be read back from the device, so this task always
     # re-applies the user (reported as changed on every run).
-    - name: Configure SNMPv3 authPriv group and user
+    - name: Configure IOS SNMPv3 authPriv group and user
       cisco.ios.ios_snmp_server:
         config:
           groups:
@@ -183,11 +203,70 @@
                 priv_option: "128"
                 password: "{{ snmp_cred.privacy_password }}"
         state: merged
+      when: snmp_device_os == 'ios'
+      no_log: true
+
+    - name: Gather existing NX-OS SNMP users and groups
+      cisco.nxos.nxos_command:
+        commands:
+          - show running-config | include ^snmp-server user
+          - show running-config | include ^snmp-server group
+      register: existing_nxos_snmp_config
+      when: snmp_device_os == 'nxos'
+      no_log: true
+
+    - name: Build NX-OS SNMP removal commands
+      ansible.builtin.set_fact:
+        nxos_user_remove_cmds: >-
+          {{ existing_nxos_snmp_config.stdout[0] | default('')
+             | regex_findall('(?m)^snmp-server user\s+(\S+)\s+(\S+)')
+             | map('join', ' ')
+             | map('regex_replace', '^(.*)$', 'no snmp-server user \1')
+             | list }}
+        nxos_group_remove_cmds: >-
+          {{ existing_nxos_snmp_config.stdout[1] | default('')
+             | regex_findall('(?m)^snmp-server group\s+\S+.*$')
+             | map('regex_replace', '^(.*)$', 'no \1')
+             | list }}
+      when: snmp_device_os == 'nxos'
+      no_log: true
+
+    - name: Remove all existing NX-OS SNMP users
+      cisco.nxos.nxos_config:
+        lines: "{{ nxos_user_remove_cmds }}"
+      when:
+        - snmp_device_os == 'nxos'
+        - nxos_user_remove_cmds | length > 0
+
+    - name: Remove all existing NX-OS SNMP groups
+      cisco.nxos.nxos_config:
+        lines: "{{ nxos_group_remove_cmds }}"
+      when:
+        - snmp_device_os == 'nxos'
+        - nxos_group_remove_cmds | length > 0
+
+    - name: Configure NX-OS SNMPv3 authPriv group
+      cisco.nxos.nxos_config:
+        lines:
+          - "snmp-server group {{ snmp_group }} v3 priv"
+      when: snmp_device_os == 'nxos'
+      no_log: true
+
+    - name: Configure NX-OS SNMPv3 authPriv user
+      cisco.nxos.nxos_config:
+        lines:
+          - >-
+            snmp-server user {{ snmp_cred.security_name }} {{ snmp_group }}
+            auth sha {{ snmp_cred.auth_password }}
+            priv aes-128 {{ snmp_cred.privacy_password }}
+        save_when: modified
+      when: snmp_device_os == 'nxos'
       no_log: true
 
     - name: Save running configuration when modified
       cisco.ios.ios_config:
         save_when: modified
+      when: snmp_device_os == 'ios'
 
     # ---------------------------------------------------------------------
     # Verification (requires pysnmp on the control node)
