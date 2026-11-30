@@ -1,37 +1,54 @@
 ---
-snmp:
-  - id: cred-1
-    version: 3
-    type: v3_auth_privacy
-    security_name: admin_cred-1
-    group: monitoring
-    auth_protocol: SHA1-96
-    auth_password: Password12345
-    privacy_protocol: AES-128
-    privacy_password: Privacy12345
-  - id: cred-2
-    version: 3
-    type: v3_auth_privacy
-    security_name: admin_cred-2
-    group: monitoring
-    auth_protocol: SHA1-96
-    auth_password: Password123456
-    privacy_protocol: AES-128
-    privacy_password: Privacy123456
-  - id: cred-3
-    version: 3
-    type: v3_auth_privacy
-    security_name: admin_cred-3
-    group: monitoring
-    auth_protocol: SHA1-96
-    auth_password: Password1234567
-    privacy_protocol: AES-128
-    privacy_password: Privacy1234567
+#snmp:
+- id: cred-1
+  version: 3
+  type: v3_auth_privacy
+  username: admin_cred-1
+  group: monitoring
+  auth_protocol: SHA1-96
+  auth_password: Password12345
+  privacy_protocol: AES-128
+  privacy_password: Privacy12345
+- id: cred-2
+  version: 3
+  type: v3_auth_privacy
+  username: admin_cred-2
+  group: monitoring
+  auth_protocol: SHA1-96
+  auth_password: Password123456
+  privacy_protocol: AES-128
+  privacy_password: Privacy123456
+- id: cred-3
+  version: 3
+  type: v3_auth_privacy
+  username: admin_cred-3
+  group: monitoring
+  auth_protocol: SHA1-96
+  auth_password: Password1234567
+  privacy_protocol: AES-128
+  privacy_password: Privacy1234567
+- id: cred-4
+  version: 3
+  type: v3_auth_no_privacy
+  username: admin_cred-4
+  group: monitoring
+  auth_protocol: SHA1-96
+  auth_password: Password1234567
+- id: cred-5
+  version: 3
+  type: v3_auth_no_privacy
+  username: admin_cred-5
+  group: snmpgroup
+  auth_protocol: MD5-96
+  auth_password: Password1234567
+- id: cred-6
+  version: 2
+  community: public
 #  - id: name-or-id
 #    version: 3
 #    type: v3_auth_no_privacy / v3_auth_privacy / ...
 #    auth_protocol: auth_protocol
-#    security_name: auth_username
+#    username: auth_username
 #    auth_password: auth_password
 #    privacy_protocol: privacy_protocol
 #    privacy_password: privacy_password
@@ -40,7 +57,7 @@ snmp:
 #    security_group: snmpgroup
 #    type: v3_auth_no_privacy
 #    auth_protocol: MD5-96
-#    security_name: auth_username
+#    username: auth_username
 #    auth_password: auth_password
 #  - id: snmp-2
 #    version: 2
