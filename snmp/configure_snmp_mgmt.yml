@@ -1,0 +1,579 @@
+---
+# Usage:
+#   ansible-playbook -i inventory.yml configure_snmp_mgmt.yml -e snmp_config_id=cred-1
+#   ansible-playbook -i inventory.yml configure_snmp_mgmt.yml -e snmp_config_id=cred-4
+#   ansible-playbook -i inventory.yml configure_snmp_mgmt.yml -e snmp_config_id=cred-5
+#   ansible-playbook -i inventory.yml configure_snmp_mgmt.yml -e snmp_config_id=cred-6
+#   ansible-playbook -i inventory.yml configure_snmp_mgmt.yml -e snmp_config_id=nautobot
+#
+# With snmp_config_id=nautobot, the credential ID is read from the device's
+# Nautobot snmp_credentials custom field. With an explicit credential ID, that
+# ID is written to the custom field after SNMP polling succeeds.
+#
+# Set snmp_acl to use a specific ACL. If it is unset or empty, the playbook
+# discovers the configured standard ACL on IOS or IPv4 ACL on NX-OS.
+# Discovery requires exactly one ACL; discovered ACL rules are left unchanged.
+#
+# Add IOS and NX-OS devices to cisco_switches. The playbook tries IOS first,
+# then NX-OS, and uses the OS reported by the device for subsequent tasks.
+# snmp_config.yml must be a YAML list of credential mappings.
+# Supports SNMPv3 authPriv/authNoPriv and SNMPv2c read-only communities.
+#
+# Replaces all SNMPv3 users when an SNMPv3 credential is selected. An SNMPv2c
+# credential adds a read-only community; other SNMP configuration is kept.
+
+- name: Configure and verify SNMP on Cisco switches
+  hosts: cisco_switches
+  gather_facts: false
+  vars:
+    ansible_connection: local
+    snmp_acl: MGMT # null #MGMT
+
+  tasks:
+    # ---------------------------------------------------------------------
+    # Pre-flight checks (no device changes yet)
+    # ---------------------------------------------------------------------
+    - name: Load SNMP credentials from the YAML list
+      ansible.builtin.set_fact:
+        snmp: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/snmp_config.yml') | from_yaml }}"
+      no_log: true
+
+    - name: Require at least one SNMP credential
+      ansible.builtin.assert:
+        that:
+          - snmp | type_debug == 'list'
+          - snmp | length > 0
+        fail_msg: "snmp_config.yml must contain a non-empty YAML list of credential mappings."
+        quiet: true
+      run_once: true
+
+    - name: Require an SNMP credential ID
+      ansible.builtin.assert:
+        that:
+          - snmp_config_id | default('') | string | length > 0
+        fail_msg: "Pass a credential ID or 'nautobot' with -e snmp_config_id=<id>."
+        quiet: true
+
+    - name: Select IOS as the initial connection platform
+      ansible.builtin.set_fact:
+        ansible_connection: ansible.netcommon.network_cli
+        ansible_network_os: cisco.ios.ios
+
+    - name: Try gathering IOS device facts
+      cisco.ios.ios_facts:
+        gather_subset:
+          - min
+      register: ios_fact_probe
+      ignore_errors: true
+      ignore_unreachable: true
+
+    - name: Select IOS when the device reports IOS
+      ansible.builtin.set_fact:
+        snmp_device_os: "{{ ios_fact_probe.ansible_facts.ansible_net_system | lower }}"
+      when:
+        - not (ios_fact_probe.failed | default(false) | bool)
+        - not (ios_fact_probe.unreachable | default(false) | bool)
+        - (ios_fact_probe.ansible_facts | default({})).ansible_net_system | default('') | lower == 'ios'
+
+    - name: Reset connection before trying NX-OS
+      ansible.builtin.meta: reset_connection
+      when: snmp_device_os is not defined
+
+    - name: Select NX-OS as the fallback connection platform
+      ansible.builtin.set_fact:
+        ansible_network_os: cisco.nxos.nxos
+      when: snmp_device_os is not defined
+
+    - name: Try gathering NX-OS device facts
+      cisco.nxos.nxos_facts:
+        gather_subset:
+          - min
+      register: nxos_fact_probe
+      ignore_errors: true
+      ignore_unreachable: true
+      when: snmp_device_os is not defined
+
+    - name: Select NX-OS when the device reports NX-OS
+      ansible.builtin.set_fact:
+        snmp_device_os: "{{ nxos_fact_probe.ansible_facts.ansible_net_system | lower }}"
+      when:
+        - snmp_device_os is not defined
+        - not (nxos_fact_probe.failed | default(false) | bool)
+        - not (nxos_fact_probe.unreachable | default(false) | bool)
+        - (nxos_fact_probe.ansible_facts | default({})).ansible_net_system | default('') | lower == 'nxos'
+
+    - name: Require the device to report IOS or NX-OS
+      ansible.builtin.assert:
+        that:
+          - snmp_device_os | default('') in ['ios', 'nxos']
+        fail_msg: >-
+          Could not identify the device as IOS or NX-OS. The IOS and NX-OS
+          fact-gathering attempts both failed or reported an unsupported OS.
+        quiet: true
+
+    - name: Look up the device SNMP credential in Nautobot
+      networktocode.nautobot.graphql_info:
+        url: "{{ nautobot_url }}"
+        token: "{{ nautobot_token }}"
+        validate_certs: false
+        query: |
+          {
+            devices(name: "{{ inventory_hostname }}") {
+              name
+              _custom_field_data
+            }
+          }
+      register: nautobot_device
+      delegate_to: localhost
+      when: snmp_config_id | default('') | string == 'nautobot'
+      no_log: true
+
+    - name: Require the device to exist in Nautobot
+      ansible.builtin.assert:
+        that:
+          - nautobot_device.data.devices | length == 1
+        fail_msg: "Expected exactly one Nautobot device named {{ inventory_hostname }}."
+        quiet: true
+      when: snmp_config_id | default('') | string == 'nautobot'
+
+    - name: Require the Nautobot device to have an SNMP credential
+      ansible.builtin.assert:
+        that:
+          - nautobot_device.data.devices[0]._custom_field_data.snmp_credentials | default('') | string | length > 0
+        fail_msg: "Device {{ inventory_hostname }} has no snmp_credentials custom field in Nautobot."
+        quiet: true
+      when: snmp_config_id | default('') | string == 'nautobot'
+
+    - name: Use the SNMP credential ID from Nautobot
+      ansible.builtin.set_fact:
+        effective_snmp_config_id: "{{ nautobot_device.data.devices[0]._custom_field_data.snmp_credentials }}"
+      when: snmp_config_id | default('') | string == 'nautobot'
+
+    - name: Use the explicitly provided SNMP credential ID
+      ansible.builtin.set_fact:
+        effective_snmp_config_id: "{{ snmp_config_id }}"
+      when: snmp_config_id | default('') | string != 'nautobot'
+
+    - name: Select the effective SNMP credential
+      ansible.builtin.set_fact:
+        selected_snmp_configs: >-
+          {{ snmp | selectattr('id', 'equalto', effective_snmp_config_id | string) | list }}
+      no_log: true
+
+    - name: Require exactly one matching SNMP credential
+      ansible.builtin.assert:
+        that:
+          - selected_snmp_configs | length == 1
+        fail_msg: >-
+          Expected exactly one SNMP credential with ID '{{ effective_snmp_config_id }}',
+          found {{ selected_snmp_configs | length }}.
+        quiet: true
+
+    - name: Set the selected credential and derived SNMP parameters
+      ansible.builtin.set_fact:
+        snmp_cred: "{{ selected_snmp_configs | first }}"
+        snmp_group: "{{ (selected_snmp_configs | first).group | default('') }}"
+        snmp_auth_algorithm: >-
+          {{ 'sha' if (selected_snmp_configs | first).auth_protocol | default('') | upper == 'SHA1-96'
+             else 'md5' }}
+        snmp_security_level: >-
+          {{ 'authPriv' if (selected_snmp_configs | first).type | default('') == 'v3_auth_privacy'
+             else 'authNoPriv' }}
+        snmp_group_security: >-
+          {{ 'priv' if (selected_snmp_configs | first).type | default('') == 'v3_auth_privacy'
+             else 'auth' }}
+        snmp_has_privacy: "{{ (selected_snmp_configs | first).type | default('') == 'v3_auth_privacy' }}"
+      no_log: true
+
+    - name: Require a supported SNMP version
+      ansible.builtin.assert:
+        that:
+          - snmp_cred.version | default('') | string in ['2', '3']
+        fail_msg: "Credential {{ snmp_cred.id }} must use SNMP version 2 or 3."
+        quiet: true
+
+    - name: Validate SNMPv3 credential values
+      ansible.builtin.assert:
+        that:
+          - snmp_cred.type | default('') in ['v3_auth_privacy', 'v3_auth_no_privacy']
+          - snmp_cred.username | default('') | string | length > 0
+          - snmp_group | length > 0
+          - snmp_cred.auth_protocol | default('') | upper in ['SHA1-96', 'MD5-96']
+          - snmp_cred.auth_password | default('') | string | length >= 8
+          - >-
+            snmp_cred.type | default('') != 'v3_auth_privacy'
+            or (
+              snmp_cred.privacy_protocol | default('') | upper == 'AES-128'
+              and snmp_cred.privacy_password | default('') | string | length >= 8
+            )
+        fail_msg: >-
+          Credential {{ snmp_cred.id }} must be SNMPv3 authNoPriv or authPriv,
+          use SHA1-96 or MD5-96, have a username, group and auth password of at
+          least 8 characters, and use AES-128 with an 8-character privacy
+          password when authPriv is selected.
+        quiet: true
+      when: snmp_cred.version | string == '3'
+      no_log: true
+
+    - name: Validate SNMPv2c community value
+      ansible.builtin.assert:
+        that:
+          - snmp_cred.community | default('') | string | length > 0
+        fail_msg: "SNMPv2 credential {{ snmp_cred.id }} must define a community."
+        quiet: true
+      when: snmp_cred.version | string == '2'
+      no_log: true
+
+    - name: Require the device IP address for SNMP polling
+      ansible.builtin.assert:
+        that:
+          - ansible_host is defined
+          - ansible_host | string | length > 0
+        fail_msg: "Set ansible_host to the device IP address in inventory."
+        quiet: true
+
+    - name: Use the explicitly provided SNMP ACL name
+      ansible.builtin.set_fact:
+        effective_snmp_acl: "{{ snmp_acl }}"
+      when:
+        - snmp_acl is not none
+        - snmp_acl | string | trim | length > 0
+
+    - name: Read configured IOS standard ACL names
+      cisco.ios.ios_command:
+        commands:
+          - show running-config | include ^ip access-list standard
+      register: existing_snmp_acl_config
+      when:
+        - snmp_acl is none or snmp_acl | string | trim | length == 0
+        - snmp_device_os == 'ios'
+
+    - name: Read configured NX-OS ACL names
+      cisco.nxos.nxos_command:
+        commands:
+          - show running-config | include ^ip access-list
+      register: existing_snmp_acl_config
+      when:
+        - snmp_acl is none or snmp_acl | string | trim | length == 0
+        - snmp_device_os == 'nxos'
+
+    - name: Extract configured IOS standard ACL names
+      ansible.builtin.set_fact:
+        discovered_snmp_acl_candidates: >-
+          {{ existing_snmp_acl_config.stdout[0] | default('')
+             | regex_findall('(?m)^ip access-list standard\\s+(\\S+)\\s*$') }}
+      when:
+        - snmp_acl is none or snmp_acl | string | trim | length == 0
+        - snmp_device_os == 'ios'
+
+    - name: Extract configured NX-OS ACL names
+      ansible.builtin.set_fact:
+        discovered_snmp_acl_candidates: >-
+          {{ existing_snmp_acl_config.stdout[0] | default('')
+             | regex_findall('(?m)^ip access-list\\s+(\\S+)\\s*$') }}
+      when:
+        - snmp_acl is none or snmp_acl | string | trim | length == 0
+        - snmp_device_os == 'nxos'
+
+    - name: Debug multiple configured ACLs when snmp_acl is unset
+      ansible.builtin.debug:
+        msg: >-
+          Found multiple ACLs on {{ inventory_hostname }}:
+          {{ discovered_snmp_acl_candidates | unique | list }}.
+          Set snmp_acl explicitly to select one.
+      when:
+        - snmp_acl is none or snmp_acl | string | trim | length == 0
+        - discovered_snmp_acl_candidates | default([]) | unique | length > 1
+
+    - name: Require exactly one configured ACL when snmp_acl is unset
+      ansible.builtin.assert:
+        that:
+          - discovered_snmp_acl_candidates | default([]) | unique | length == 1
+        fail_msg: >-
+          Expected exactly one configured ACL on {{ inventory_hostname }},
+          found {{ discovered_snmp_acl_candidates | default([]) | unique | length }}.
+          Set snmp_acl explicitly when the device has zero or multiple ACLs.
+        quiet: true
+      when: snmp_acl is none or snmp_acl | string | trim | length == 0
+
+    - name: Use the ACL discovered from the device configuration
+      ansible.builtin.set_fact:
+        effective_snmp_acl: "{{ discovered_snmp_acl_candidates | unique | first }}"
+      when: snmp_acl is none or snmp_acl | string | trim | length == 0
+
+    # ---------------------------------------------------------------------
+    # Device configuration
+    # ---------------------------------------------------------------------
+    - name: Configure the IOS standard ACL for SNMP access
+      cisco.ios.ios_config:
+        parents:
+          - "ip access-list standard {{ effective_snmp_acl }}"
+        lines:
+          - permit any
+      when:
+        - snmp_device_os == 'ios'
+        - snmp_acl is not none
+        - snmp_acl | string | trim | length > 0
+
+    - name: Configure the NX-OS ACL for SNMP access
+      cisco.nxos.nxos_config:
+        parents:
+          - "ip access-list {{ effective_snmp_acl }}"
+        lines:
+          - permit ip any any
+      when:
+        - snmp_device_os == 'nxos'
+        - snmp_acl is not none
+        - snmp_acl | string | trim | length > 0
+
+    - name: Gather existing IOS SNMP configuration
+      cisco.ios.ios_snmp_server:
+        state: gathered
+      register: existing_snmp_config
+      when:
+        - snmp_device_os == 'ios'
+        - snmp_cred.version | string == '3'
+
+    # NOTE: ios_snmp_server with state=deleted ignores 'config' and wipes the
+    # complete SNMP configuration. Remove the users explicitly instead.
+    # All existing users are removed, including the selected credential;
+    # it is re-created by the following tasks.
+    - name: Remove all existing IOS SNMP users
+      cisco.ios.ios_config:
+        lines: "{{ user_remove_cmds }}"
+      vars:
+        existing_users: "{{ existing_snmp_config.gathered.users | default([]) }}"
+        user_remove_cmds: >-
+          {{ existing_users | map(attribute='username')
+             | zip(existing_users | map(attribute='group'))
+             | map('join', ' ')
+             | map('regex_replace', '^(.*)$', 'no snmp-server user \1 v3')
+             | list }}
+      when:
+        - snmp_device_os == 'ios'
+        - snmp_cred.version | string == '3'
+        - existing_users | length > 0
+
+    # All existing groups are removed, including the selected group;
+    # it is re-created by the following task. Groups are removed after the
+    # users, so no user is left pointing to a missing group.
+    - name: Remove all existing IOS SNMP groups
+      cisco.ios.ios_config:
+        lines:
+          - >-
+            no snmp-server group {{ item.group }} {{ item.version | default('v3') }}
+            {{- (' ' ~ item.version_option) if item.version_option is defined else '' }}
+            {{- (' context ' ~ item.context) if item.context is defined else '' }}
+      loop: "{{ existing_snmp_config.gathered.groups | default([]) }}"
+      loop_control:
+        label: "{{ item.group }}"
+      when:
+        - snmp_device_os == 'ios'
+        - snmp_cred.version | string == '3'
+
+    # Passwords cannot be read back from the device, so this task always
+    # re-applies the user (reported as changed on every run).
+    - name: Configure IOS SNMPv3 authPriv group and user
+      cisco.ios.ios_snmp_server:
+        config:
+          groups:
+            - group: "{{ snmp_group }}"
+              version: v3
+              version_option: priv
+              acl_v4: "{{ effective_snmp_acl }}"
+          users:
+            - username: "{{ snmp_cred.username }}"
+              group: "{{ snmp_group }}"
+              version: v3
+              authentication:
+                algorithm: "{{ snmp_auth_algorithm }}"
+                password: "{{ snmp_cred.auth_password }}"
+              encryption:
+                priv: aes
+                priv_option: "128"
+                password: "{{ snmp_cred.privacy_password }}"
+        state: merged
+      when:
+        - snmp_device_os == 'ios'
+        - snmp_cred.version | string == '3'
+        - snmp_has_privacy | bool
+      no_log: true
+
+    - name: Configure IOS SNMPv3 authNoPriv group and user
+      cisco.ios.ios_snmp_server:
+        config:
+          groups:
+            - group: "{{ snmp_group }}"
+              version: v3
+              version_option: auth
+              acl_v4: "{{ effective_snmp_acl }}"
+          users:
+            - username: "{{ snmp_cred.username }}"
+              group: "{{ snmp_group }}"
+              version: v3
+              authentication:
+                algorithm: "{{ snmp_auth_algorithm }}"
+                password: "{{ snmp_cred.auth_password }}"
+        state: merged
+      when:
+        - snmp_device_os == 'ios'
+        - snmp_cred.version | string == '3'
+        - not (snmp_has_privacy | bool)
+      no_log: true
+
+    - name: Configure IOS SNMPv2c read-only community
+      cisco.ios.ios_snmp_server:
+        config:
+          communities:
+            - name: "{{ snmp_cred.community }}"
+              ro: true
+              acl_v4: "{{ effective_snmp_acl }}"
+        state: merged
+      when:
+        - snmp_device_os == 'ios'
+        - snmp_cred.version | string == '2'
+      no_log: true
+
+    - name: Gather existing NX-OS SNMP users and groups
+      cisco.nxos.nxos_command:
+        commands:
+          - show running-config | include ^snmp-server user
+          - show running-config | include ^snmp-server group
+      register: existing_nxos_snmp_config
+      when:
+        - snmp_device_os == 'nxos'
+        - snmp_cred.version | string == '3'
+      no_log: true
+
+    - name: Build NX-OS SNMP removal commands
+      ansible.builtin.set_fact:
+        nxos_user_remove_cmds: >-
+          {{ existing_nxos_snmp_config.stdout[0] | default('')
+             | regex_findall('(?m)^snmp-server user\s+(\S+)\s+(\S+)')
+             | map('join', ' ')
+             | map('regex_replace', '^(.*)$', 'no snmp-server user \1')
+             | list }}
+        nxos_group_remove_cmds: >-
+          {{ existing_nxos_snmp_config.stdout[1] | default('')
+             | regex_findall('(?m)^snmp-server group\s+\S+.*$')
+             | map('regex_replace', '^(.*)$', 'no \1')
+             | list }}
+      when:
+        - snmp_device_os == 'nxos'
+        - snmp_cred.version | string == '3'
+      no_log: true
+
+    - name: Remove all existing NX-OS SNMP users
+      cisco.nxos.nxos_config:
+        lines: "{{ nxos_user_remove_cmds }}"
+      when:
+        - snmp_device_os == 'nxos'
+        - snmp_cred.version | string == '3'
+        - nxos_user_remove_cmds | length > 0
+
+    - name: Remove all existing NX-OS SNMP groups
+      cisco.nxos.nxos_config:
+        lines: "{{ nxos_group_remove_cmds }}"
+      when:
+        - snmp_device_os == 'nxos'
+        - snmp_cred.version | string == '3'
+        - nxos_group_remove_cmds | length > 0
+
+    - name: Configure NX-OS SNMPv3 group
+      cisco.nxos.nxos_config:
+        lines:
+          - "snmp-server group {{ snmp_group }} v3 {{ snmp_group_security }} access {{ effective_snmp_acl }}"
+      when:
+        - snmp_device_os == 'nxos'
+        - snmp_cred.version | string == '3'
+      no_log: true
+
+    - name: Configure NX-OS SNMPv3 user
+      cisco.nxos.nxos_config:
+        lines: "{{ nxos_snmp_user_command }}"
+      vars:
+        nxos_snmp_user_command: >-
+          {{ 'snmp-server user ' ~ snmp_cred.username ~ ' ' ~ snmp_group
+             ~ ' auth ' ~ snmp_auth_algorithm ~ ' ' ~ snmp_cred.auth_password
+             ~ (' priv aes-128 ' ~ snmp_cred.privacy_password if snmp_has_privacy else '') }}
+      when:
+        - snmp_device_os == 'nxos'
+        - snmp_cred.version | string == '3'
+      no_log: true
+
+    - name: Configure NX-OS SNMPv2c read-only community
+      cisco.nxos.nxos_snmp_server:
+        config:
+          communities:
+            - name: "{{ snmp_cred.community }}"
+              ro: true
+              use_ipv4acl: "{{ effective_snmp_acl }}"
+        state: merged
+      when:
+        - snmp_device_os == 'nxos'
+        - snmp_cred.version | string == '2'
+      no_log: true
+
+    - name: Save running configuration when modified
+      cisco.ios.ios_config:
+        save_when: modified
+      when: snmp_device_os == 'ios'
+
+    - name: Save NX-OS running configuration when modified
+      cisco.nxos.nxos_config:
+        save_when: modified
+      when: snmp_device_os == 'nxos'
+
+    # ---------------------------------------------------------------------
+    # Verification (requires pysnmp on the control node)
+    # ---------------------------------------------------------------------
+    - name: Verify SNMPv3 polling from the control node
+      community.general.snmp_facts:
+        host: "{{ ansible_host }}"
+        version: v3
+        level: "{{ snmp_security_level }}"
+        username: "{{ snmp_cred.username }}"
+        integrity: "{{ snmp_auth_algorithm }}"
+        authkey: "{{ snmp_cred.auth_password }}"
+        privacy: "{{ 'aes' if snmp_has_privacy else omit }}"
+        privkey: "{{ snmp_cred.privacy_password | default(omit) }}"
+      delegate_to: localhost
+      register: snmp_poll
+      retries: 3
+      delay: 5
+      until: snmp_poll is succeeded
+      when: snmp_cred.version | string == '3'
+      no_log: true
+
+    - name: Verify SNMPv2c polling from the control node
+      community.general.snmp_facts:
+        host: "{{ ansible_host }}"
+        version: v2c
+        community: "{{ snmp_cred.community }}"
+      delegate_to: localhost
+      register: snmp_poll
+      retries: 3
+      delay: 5
+      until: snmp_poll is succeeded
+      when: snmp_cred.version | string == '2'
+      no_log: true
+
+    - name: Save the configured SNMP credential ID in Nautobot
+      networktocode.nautobot.device:
+        url: "{{ nautobot_url }}"
+        token: "{{ nautobot_token }}"
+        validate_certs: false
+        name: "{{ inventory_hostname }}"
+        custom_fields:
+          snmp_credentials: "{{ effective_snmp_config_id }}"
+        state: present
+      delegate_to: localhost
+      when: snmp_config_id | default('') | string != 'nautobot'
+      no_log: true
+
+    - name: Report sanitized SNMP verification results
+      ansible.builtin.debug:
+        msg: >-
+          SNMP polling succeeded for {{ inventory_hostname }}
+          (credential {{ snmp_cred.id }},
+          sysName={{ snmp_poll.ansible_facts.ansible_sysname | default('unavailable') }}).
